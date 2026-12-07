@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Просмотр 3DS</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font-family: sans-serif; background: #2b2f36; color: #eee; }
+  #stage { position: absolute; inset: 0; }
+  #overlay { position: absolute; top: 0; left: 0; pointer-events: none; z-index: 1; }
+  #bar { position: absolute; top: 0; left: 0; right: 0; padding: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; background: rgba(0,0,0,.55); z-index: 2; }
+  #bar button, #bar label, #bar select { background: #3a4150; color: #fff; border: 1px solid #555; border-radius: 4px; padding: 6px 10px; font-size: 14px; cursor: pointer; }
+  #bar button.on { background: #2f7ed8; }
+  .sep { width: 12px; }
+  #info { position: absolute; bottom: 8px; left: 8px; padding: 6px 10px; font-size: 13px; background: rgba(0,0,0,.6); border-radius: 4px; z-index: 2; }
+  #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 20px; color: #aab; text-align: center; padding: 20px; z-index: 2; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<canvas id="overlay"></canvas>
+
+<div id="bar">
+  <label for="file">Открыть .3ds</label>
+  <input type="file" id="file" accept=".3ds" hidden>
+  <span class="sep"></span>
+  <button data-view="top">Сверху</button>
+  <button data-view="bottom">Снизу</button>
+  <button data-view="front">Спереди</button>
+  <button data-view="back">Сзади</button>
+  <button data-view="left">Слева</button>
+  <button data-view="right">Справа</button>
+  <button data-view="iso">Изометрия</button>
+  <span class="sep"></span>
+  <button id="dimBtn">Размеры: выкл</button>
+  <button id="clearBtn">Очистить размеры</button>
+  <select id="units" title="В каких единицах сохранена модель">
+    <option value="1">модель в мм</option>
+    <option value="10">модель в см</option>
+    <option value="1000">модель в м</option>
+  </select>
+</div>
+
+<div id="msg">Откройте файл .3ds кнопкой «Открыть .3ds»<br>или перетащите файл в окно</div>
+<div id="info"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/TDSLoader.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+// ---------- сцена ----------
+const stage = document.getElementById('stage');
+const overlay = document.getElementById('overlay');
+const ctx = overlay.getContext('2d');
+const msg = document.getElementById('msg');
+const info = document.getElementById('info');
+const units = document.getElementById('units');
+
+function showError(text) {
+  msg.textContent = text;
+  msg.style.display = 'flex';
+}
+
+// Проверка, что библиотеки загрузились
+if (typeof THREE === 'undefined' || typeof THREE.OrbitControls === 'undefined' || typeof THREE.TDSLoader === 'undefined') {
+  showError('Не загрузились библиотеки three.js. Проверьте интернет и обновите страницу (F5).');
+  throw new Error('three.js components not loaded');
+}
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2b2f36);
+scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(1, 2, 3);
+scene.add(sun);
+
+// 3ds использует ось Z как «вверх», в three.js ось Y. Поворачиваем модель.
+const root = new THREE.Group();
+root.rotation.x = -Math.PI / 2;
+scene.add(root);
+
+let frustum = 1000;   // видимая высота сцены, в единицах модели
+let center = new THREE.Vector3();
+let modelInfo = '';
+
+const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1e7, 1e7);
+const controls = new THREE.OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+function applyFrustum() {
+  const a = window.innerWidth / window.innerHeight;
+  camera.left = -frustum * a / 2;
+  camera.right = frustum * a / 2;
+  camera.top = frustum / 2;
+  camera.bottom = -frustum / 2;
+  camera.updateProjectionMatrix();
+}
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h);
+  overlay.width = w;
+  overlay.height = h;
+  applyFrustum();
+}
+window.addEventListener('resize', resize);
+
+// ---------- виды ----------
+const views = {
+  top:    { dir: [0, 1, 0],  up: [0, 0, -1] },
+  bottom: { dir: [0, -1, 0], up: [0, 0, 1] },
+  front:  { dir: [0, 0, 1],  up: [0, 1, 0] },
+  back:   { dir: [0, 0, -1], up: [0, 1, 0] },
+  left:   { dir: [-1, 0, 0], up: [0, 1, 0] },
+  right:  { dir: [1, 0, 0],  up: [0, 1, 0] },
+  iso:    { dir: [1, 1, 1],  up: [0, 1, 0] }
+};
+
+function setView(name) {
+  const v = views[name];
+  const d = new THREE.Vector3(...v.dir).normalize();
+  camera.up.set(...v.up);
+  camera.position.copy(center).addScaledVector(d, frustum * 10);
+  camera.zoom = 1;
+  camera.lookAt(center);
+  controls.target.copy(center);
+  camera.updateProjectionMatrix();
+  controls.update();
+  document.querySelectorAll('[data-view]').forEach(b =>
+    b.classList.toggle('on', b.dataset.view === name));
+}
+document.querySelectorAll('[data-view]').forEach(b =>
+  b.addEventListener('click', () => setView(b.dataset.view)));
+
+// ---------- загрузка модели ----------
+const loader = new THREE.TDSLoader();
+
+function showModel(buffer, name, texturePath) {
+  try {
+    while (root.children.length) root.remove(root.children[0]);
+    dims.length = 0;
+    pending = null;
+
+    const obj = loader.parse(buffer, texturePath || '');
+    root.add(obj);
+    root.updateMatrixWorld(true);
+
+    const box = new THREE.Box3().setFromObject(root);
+    if (box.isEmpty()) {
+      showError('Файл ' + name + ' открылся, но геометрии в нём не найдено. Возможно, это вариант .3ds, который просмотрщик не понимает. Пришлите мне этот файл или текст из консоли (F12).');
+      return;
+    }
+
+    center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    frustum = Math.max(size.x, size.y, size.z) * 1.3 || 1000;
+    applyFrustum();
+    setView('iso');
+
+    const m = +units.value;
+    modelInfo = `${name} | габариты ${(size.x * m).toFixed(0)} × ${(size.y * m).toFixed(0)} × ${(size.z * m).toFixed(0)} мм`;
+    msg.style.display = 'none';
+    updateInfo();
+  } catch (err) {
+    console.error(err);
+    showError('Ошибка при открытии: ' + err.message + '. Откройте F12 → Console и пришлите текст ошибки.');
+  }
+}
+
+function readFile(f) {
+  showError('Открываю файл ' + f.name + '...');
+  const r = new FileReader();
+  r.onload = () => showModel(r.result, f.name, '');
+  r.onerror = () => showError('Не удалось прочитать файл');
+  r.readAsArrayBuffer(f);
+}
+
+document.getElementById('file').addEventListener('change', e => {
+  if (e.target.files[0]) readFile(e.target.files[0]);
+});
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => {
+  e.preventDefault();
+  if (e.dataTransfer.files[0]) readFile(e.dataTransfer.files[0]);
+});
+
+// Модель по ссылке: viewer_fixed.html?model=models/cabinet.3ds
+const params = new URLSearchParams(location.search);
+const modelParam = params.get('model');
+if (modelParam) {
+  const url = new URL(modelParam, location.href);
+  const folder = url.href.slice(0, url.href.lastIndexOf('/') + 1);
+  showError('Загрузка модели...');
+  fetch(url)
+    .then(r => { if (!r.ok) throw new Error('код ' + r.status); return r.arrayBuffer(); })
+    .then(buf => showModel(buf, decodeURIComponent(url.pathname.split('/').pop()), folder))
+    .catch(err => showError('Не удалось загрузить модель: ' + err.message));
+}
+
+// ---------- размерные линии ----------
+const dims = [];        // [{a: Vector3, b: Vector3}]
+let pending = null;     // первая точка, пока ждём вторую
+let dimMode = false;
+let downPos = null;
+
+const dimBtn = document.getElementById('dimBtn');
+dimBtn.addEventListener('click', () => {
+  dimMode = !dimMode;
+  pending = null;
+  dimBtn.textContent = 'Размеры: ' + (dimMode ? 'вкл' : 'выкл');
+  dimBtn.classList.toggle('on', dimMode);
+  updateInfo();
+});
+document.getElementById('clearBtn').addEventListener('click', () => {
+  dims.length = 0;
+  pending = null;
+  updateInfo();
+});
+units.addEventListener('change', updateInfo);
+
+function pickPoint(clientX, clientY) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((clientX - rect.left) / rect.width) * 2 - 1,
+    -((clientY - rect.top) / rect.height) * 2 + 1);
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(ndc, camera);
+  const hits = ray.intersectObject(root, true);
+  if (!hits.length) return null;
+
+  const h = hits[0];
+  // Прилипание к ближайшей вершине грани, если она рядом с курсором
+  if (h.face && h.object.geometry.attributes.position) {
+    const pos = h.object.geometry.attributes.position;
+    let best = null, bestD = Infinity;
+    [h.face.a, h.face.b, h.face.c].forEach(i => {
+      const v = new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(h.object.matrixWorld);
+      const d = v.distanceTo(h.point);
+      if (d < bestD) { bestD = d; best = v; }
+    });
+    if (best && bestD < frustum * 0.02) return best;
+  }
+  return h.point.clone();
+}
+
+renderer.domElement.addEventListener('pointerdown', e => { downPos = { x: e.clientX, y: e.clientY }; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!dimMode || !downPos) return;
+  // если мышь заметно двигалась, это вращение, а не клик
+  if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) return;
+  const p = pickPoint(e.clientX, e.clientY);
+  if (!p) return;
+  if (!pending) {
+    pending = p;
+  } else {
+    dims.push({ a: pending, b: p });
+    pending = null;
+  }
+  updateInfo();
+});
+
+function toScreen(v) {
+  const p = v.clone().project(camera);
+  return { x: (p.x + 1) / 2 * overlay.width, y: (1 - p.y) / 2 * overlay.height };
+}
+
+function arrowHead(from, to) {
+  const ang = Math.atan2(to.y - from.y, to.x - from.x);
+  const len = 10;
+  ctx.beginPath();
+  ctx.moveTo(to.x, to.y);
+  ctx.lineTo(to.x - len * Math.cos(ang - 0.35), to.y - len * Math.sin(ang - 0.35));
+  ctx.lineTo(to.x - len * Math.cos(ang + 0.35), to.y - len * Math.sin(ang + 0.35));
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawDim(a, b) {
+  const A = toScreen(a), B = toScreen(b);
+  const color = '#ffd24a';
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 1.5;
+
+  ctx.beginPath();
+  ctx.moveTo(A.x, A.y);
+  ctx.lineTo(B.x, B.y);
+  ctx.stroke();
+  arrowHead(B, A);
+  arrowHead(A, B);
+
+  // длина в 3D по координатам модели, переводим в мм
+  const mm = a.distanceTo(b) * +units.value;
+  const text = mm.toFixed(1) + ' мм';
+  ctx.font = '14px sans-serif';
+  const tw = ctx.measureText(text).width;
+  const mx = (A.x + B.x) / 2, my = (A.y + B.y) / 2;
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(mx - tw / 2 - 4, my - 18, tw + 8, 20);
+  ctx.fillStyle = color;
+  ctx.fillText(text, mx - tw / 2, my - 4);
+}
+
+function drawOverlay() {
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  dims.forEach(d => drawDim(d.a, d.b));
+  if (pending) {
+    const P = toScreen(pending);
+    ctx.fillStyle = '#ffd24a';
+    ctx.beginPath();
+    ctx.arc(P.x, P.y, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function updateInfo() {
+  let text = modelInfo;
+  if (dimMode) text += (text ? ' | ' : '') + (pending ? 'Кликните вторую точку' : 'Кликните первую точку');
+  info.textContent = text;
+}
+
+// ---------- цикл отрисовки ----------
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+  drawOverlay();
+}
+
+resize();
+setView('iso');
+animate();
+</script>
+</body>
+</html>
